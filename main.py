@@ -1,7 +1,8 @@
 import sys
 import os
 import json
-from PySide6.QtWidgets import QApplication, QMainWindow, QFileDialog, QInputDialog, QMessageBox, QLabel, \
+from collections import Counter
+from PySide6.QtWidgets import QApplication, QMainWindow, QFileDialog, QMessageBox, QLabel, \
     QListWidgetItem, QDialog, QMenu, QAbstractItemView, QProgressBar, QVBoxLayout, QHBoxLayout, QPushButton, QLineEdit, \
     QCheckBox, QListWidget, QFrame, QWidget
 from PySide6.QtCore import Qt, QPointF, QRectF, QThread, Signal, QSize, QEvent, QSettings
@@ -18,14 +19,64 @@ except ImportError:
 from ui.main_window import Ui_MainWindow, TemplateSelectorWidget, FormatSelectorWidget
 from ui.template_dialog import SkeletonTemplateDialog
 from ui.model_selector_dialog import ModelSelectorDialog
+from ui.class_group_library_dialog import ClassGroupLibraryDialog
 from ui.theme import DARK_THEME, LIGHT_THEME
 from labelpaw.graphics.canvas import Canvas, CanvasMode
 from labelpaw.models.sam_client import SAMClient, SAM_MODEL_MAP
 from labelpaw.data.exporter import Exporter
+from labelpaw.data.annotation_status import (
+    COMPLETED_STATUSES,
+    STATUS_ANNOTATED,
+    STATUS_CONFIRMED_EMPTY,
+    STATUS_INVALID,
+    STATUS_UNMARKED,
+    annotation_path,
+    delete_annotation_files,
+    inspect_annotation,
+    remove_empty_annotation,
+)
+from labelpaw.data.class_categories import (
+    CategoryMigrationError,
+    build_category_migration,
+    commit_category_migration,
+    decode_class_groups,
+    encode_class_groups,
+)
 from labelpaw.graphics.shapes import RectShape, PolyShape, PointShape, RotatedRectShape, PoseShape
 from labelpaw.config.pose_template import TemplateManager
 from utils.message import DialogOver
 from labelpaw.models.yolo_predictor import YoloPredictorWorker
+from ui.file_status_delegate import (
+    ANNOTATION_COUNT_ROLE,
+    FILE_PATH_ROLE,
+    STATUS_REASON_ROLE,
+    STATUS_ROLE,
+    FileStatusDelegate,
+    apply_file_status_filter,
+)
+
+
+class AnnotationStatusWorker(QThread):
+    result_ready = Signal(str, str, int, str)
+
+    def __init__(self, image_paths, format_type, confirmed_empty_paths, context, parent=None):
+        super().__init__(parent)
+        self.image_paths = list(image_paths)
+        self.format_type = format_type
+        self.confirmed_empty_paths = set(confirmed_empty_paths)
+        self.context = context
+
+    def run(self):
+        for image_path in self.image_paths:
+            if self.isInterruptionRequested():
+                break
+            canonical_path = os.path.normcase(os.path.abspath(image_path))
+            result = inspect_annotation(
+                image_path,
+                self.format_type,
+                canonical_path in self.confirmed_empty_paths,
+            )
+            self.result_ready.emit(image_path, result.status, result.count, result.reason)
 
 
 class SamBatchWorker(QThread):
@@ -242,13 +293,20 @@ class SamBatchWorker(QThread):
                             Exporter.save_xml(out_path, img_path, w_img, h_img, all_shapes)
                     elif self.overwrite:
                         # 覆盖模式下且无新标注时清空文件
-                        for ext in [".json", ".txt", ".xml"]:
-                            out_path = base_name + ext
-                            if os.path.exists(out_path):
-                                try:
-                                    os.remove(out_path)
-                                except Exception as e:
-                                    print(f"删除空标注文件失败 {out_path}: {e}")
+                        out_path = annotation_path(img_path, self.current_format)
+                        if os.path.exists(out_path):
+                            try:
+                                os.remove(out_path)
+                            except Exception as e:
+                                print(f"删除空标注文件失败 {out_path}: {e}")
+
+                elif self.overwrite:
+                    out_path = annotation_path(img_path, self.current_format)
+                    if os.path.exists(out_path):
+                        try:
+                            os.remove(out_path)
+                        except Exception as e:
+                            print(f"删除空标注文件失败 {out_path}: {e}")
 
                 processed += 1
 
@@ -538,13 +596,12 @@ class YoloBatchPredictorWorker(QThread):
                         out_path = base_name + ".xml"
                         Exporter.save_xml(out_path, img_path, w_img, h_img, export_shapes)
                 elif self.overwrite:
-                    for ext in [".json", ".txt", ".xml"]:
-                        out_path = base_name + ext
-                        if os.path.exists(out_path):
-                            try:
-                                os.remove(out_path)
-                            except Exception as e:
-                                print(f"无法删除空标注文件 {out_path}: {e}")
+                    out_path = annotation_path(img_path, self.current_format)
+                    if os.path.exists(out_path):
+                        try:
+                            os.remove(out_path)
+                        except Exception as e:
+                            print(f"无法删除空标注文件 {out_path}: {e}")
 
                 processed += 1
 
@@ -1026,8 +1083,18 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.current_image_path = None
         self.current_dir = None
         self.class_list = []
+        self.class_groups = {}
         self.current_format = "json"
         self.yolo_filtered_class_ids = []
+        self._file_items = {}
+        self._status_worker = None
+        self._status_refresh_all = False
+        self._status_refresh_paths = set()
+        self._confirmed_empty_paths = self._load_confirmed_empty_paths()
+        self._annotation_load_ok = True
+        self._annotation_loaded_path = None
+        self._annotation_loaded_format = None
+        self.listFiles.setItemDelegate(FileStatusDelegate(self.listFiles))
 
         self.modeLabel = QLabel("模式: 矩形标注")
         self.statusBar.addWidget(self.modeLabel)
@@ -1050,6 +1117,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._init_pose_templates()
 
         self._connect_signals()
+        self._load_class_groups()
         self._set_mode(CanvasMode.RECT)
         
         # 初始化模型下拉菜单
@@ -1308,9 +1376,13 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         self.chkSelectAll.stateChanged.connect(self.on_select_all_toggled)
         self.btnDeleteFiles.clicked.connect(self.delete_checked_files)
+        self.btnClearCurrentAnnotations.clicked.connect(self.clear_current_annotations)
+        self.btnDeleteCheckedAnnotations.clicked.connect(self.delete_checked_annotations)
+        self.actionClearCurrentAnnotations.triggered.connect(self.clear_current_annotations)
         self.listFiles.itemChanged.connect(self.on_file_item_changed)
         self.listFiles.currentItemChanged.connect(self.on_file_selected)
         self.listFiles.customContextMenuRequested.connect(self.show_file_list_context_menu)
+        self.fileStatusFilter.currentIndexChanged.connect(self._apply_file_filter)
         self.scene.mouse_moved.connect(self.update_coordinate_label)
         self.scene.shape_drawn.connect(self.handle_new_shape)
 
@@ -1324,9 +1396,397 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         # 类别管理组件信号
         self.classListWidget.class_added.connect(self._on_class_added_from_widget)
         self.classListWidget.class_renamed.connect(self._on_class_renamed_from_widget)
+        self.classListWidget.class_deleted.connect(self._on_class_deleted_from_widget)
         self.classListWidget.color_changed.connect(self.on_class_color_changed)
         self.classListWidget.item_changed.connect(self.on_list_item_changed)
         self.classListWidget.shape_class_reassigned.connect(self.on_shape_class_reassigned)
+        self.classListWidget.treeWidget.itemSelectionChanged.connect(self._remember_selected_class)
+
+        self.btnOpenClassGroupLibrary.clicked.connect(self.open_class_group_library)
+
+    def _class_settings(self):
+        return QSettings("luohuabuxiema", "LabelPaw")
+
+    @staticmethod
+    def _canonical_path(path):
+        return os.path.normcase(os.path.abspath(path))
+
+    def _load_confirmed_empty_paths(self):
+        raw = self._class_settings().value("annotation_status/confirmed_empty_paths", "[]")
+        try:
+            paths = json.loads(raw) if isinstance(raw, str) else []
+        except (TypeError, ValueError):
+            paths = []
+        if not isinstance(paths, list):
+            return set()
+        return {self._canonical_path(path) for path in paths if isinstance(path, str) and path}
+
+    def _persist_confirmed_empty_paths(self):
+        settings = self._class_settings()
+        settings.setValue(
+            "annotation_status/confirmed_empty_paths",
+            json.dumps(sorted(self._confirmed_empty_paths), ensure_ascii=False),
+        )
+        settings.sync()
+
+    def _clear_confirmed_empty(self, image_path):
+        canonical_path = self._canonical_path(image_path)
+        if canonical_path not in self._confirmed_empty_paths:
+            return
+        self._confirmed_empty_paths.discard(canonical_path)
+        self._persist_confirmed_empty_paths()
+
+    def _set_confirmed_empty(self, items, confirmed):
+        changed_paths = []
+        for item in items:
+            image_path = self._item_path(item)
+            if not image_path:
+                continue
+            canonical_path = self._canonical_path(image_path)
+            if confirmed:
+                if item.data(STATUS_ROLE) == STATUS_INVALID:
+                    continue
+                self._confirmed_empty_paths.add(canonical_path)
+            else:
+                self._confirmed_empty_paths.discard(canonical_path)
+            changed_paths.append(image_path)
+        if changed_paths:
+            self._persist_confirmed_empty_paths()
+            self.request_annotation_status_refresh(changed_paths)
+
+    def _item_path(self, item):
+        if item is None:
+            return ""
+        return item.data(FILE_PATH_ROLE) or item.text()
+
+    def _create_file_item(self, image_path):
+        item = QListWidgetItem(image_path)
+        item.setData(FILE_PATH_ROLE, image_path)
+        item.setData(STATUS_ROLE, STATUS_UNMARKED)
+        item.setData(ANNOTATION_COUNT_ROLE, 0)
+        item.setData(STATUS_REASON_ROLE, "")
+        item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+        item.setCheckState(Qt.Unchecked)
+        self._file_items[self._canonical_path(image_path)] = item
+        return item
+
+    def _populate_file_list(self, dir_path, selected_path=""):
+        self.listFiles.blockSignals(True)
+        self.listFiles.clear()
+        self._file_items.clear()
+        target_row = -1
+        for filename in os.listdir(dir_path):
+            if not filename.lower().endswith((".png", ".jpg", ".jpeg", ".bmp")):
+                continue
+            full_path = os.path.join(dir_path, filename)
+            item = self._create_file_item(full_path)
+            self.listFiles.addItem(item)
+            if selected_path and self._canonical_path(full_path) == self._canonical_path(selected_path):
+                target_row = self.listFiles.count() - 1
+        self.listFiles.blockSignals(False)
+        self._apply_file_filter()
+        self.request_annotation_status_refresh()
+        if self.listFiles.count():
+            self.listFiles.setCurrentRow(target_row if target_row >= 0 else 0)
+
+    def _visible_items(self):
+        return [
+            self.listFiles.item(index)
+            for index in range(self.listFiles.count())
+            if not self.listFiles.item(index).isHidden()
+        ]
+
+    def _checked_visible_paths(self):
+        return [
+            self._item_path(item)
+            for item in self._visible_items()
+            if item.checkState() == Qt.Checked
+        ]
+
+    def request_annotation_status_refresh(self, image_paths=None):
+        if image_paths is None:
+            self._status_refresh_all = True
+            self._status_refresh_paths.clear()
+        elif not self._status_refresh_all:
+            self._status_refresh_paths.update(self._canonical_path(path) for path in image_paths)
+        if self._status_worker is None or not self._status_worker.isRunning():
+            self._start_annotation_status_refresh()
+
+    def _start_annotation_status_refresh(self):
+        if self._status_refresh_all:
+            paths = [self._item_path(item) for item in self._file_items.values()]
+        else:
+            paths = [
+                self._item_path(self._file_items[path])
+                for path in self._status_refresh_paths
+                if path in self._file_items
+            ]
+        self._status_refresh_all = False
+        self._status_refresh_paths.clear()
+        if not paths:
+            self._update_file_progress()
+            return
+
+        context = (self._canonical_path(self.current_dir or ""), self.current_format)
+        worker = AnnotationStatusWorker(
+            paths,
+            self.current_format,
+            self._confirmed_empty_paths,
+            context,
+            self,
+        )
+        self._status_worker = worker
+        worker.result_ready.connect(
+            lambda path, status, count, reason, active_worker=worker: self._apply_annotation_status(
+                active_worker, path, status, count, reason
+            )
+        )
+        worker.finished.connect(lambda active_worker=worker: self._finish_annotation_status_refresh(active_worker))
+        worker.start()
+
+    def _apply_annotation_status(self, worker, image_path, status, count, reason):
+        current_context = (self._canonical_path(self.current_dir or ""), self.current_format)
+        if worker.context != current_context:
+            return
+        item = self._file_items.get(self._canonical_path(image_path))
+        if item is None:
+            return
+        item.setData(STATUS_ROLE, status)
+        item.setData(ANNOTATION_COUNT_ROLE, count)
+        item.setData(STATUS_REASON_ROLE, reason)
+        if status == STATUS_INVALID:
+            item.setToolTip(f"标注异常：{reason}")
+        else:
+            item.setToolTip(image_path)
+        if status == STATUS_ANNOTATED:
+            self._clear_confirmed_empty(image_path)
+        self.listFiles.viewport().update()
+
+    def _finish_annotation_status_refresh(self, worker):
+        if self._status_worker is worker:
+            self._status_worker = None
+        worker.deleteLater()
+        self._apply_file_filter()
+        self._update_file_progress()
+        if self._status_refresh_all or self._status_refresh_paths:
+            self._start_annotation_status_refresh()
+
+    def _apply_file_filter(self, _index=None):
+        filter_value = self.fileStatusFilter.currentData() or "all"
+        current_item = self.listFiles.currentItem()
+        visible_items = apply_file_status_filter(self.listFiles, filter_value)
+        if current_item and current_item.isHidden():
+            self.listFiles.setCurrentItem(visible_items[0] if visible_items else None)
+        self.update_selected_count()
+
+    def _update_file_progress(self):
+        total = self.listFiles.count()
+        completed = sum(
+            1
+            for index in range(total)
+            if self.listFiles.item(index).data(STATUS_ROLE) in COMPLETED_STATUSES
+        )
+        self.labelFileProgress.setText(f"完成 {completed}/{total}")
+        self.fileProgressBar.setRange(0, max(1, total))
+        self.fileProgressBar.setValue(completed)
+
+    def _load_class_groups(self):
+        """从用户配置中加载跨项目共享的类别组。"""
+        settings = self._class_settings()
+        raw = settings.value("class_groups/data", "{}")
+        groups = decode_class_groups(raw)
+
+        self.class_groups = {}
+        if isinstance(groups, dict):
+            for name, value in groups.items():
+                if not isinstance(name, str):
+                    continue
+                classes = value.get("classes", [])
+                colors = value.get("colors", {})
+                group = self._normalize_class_group(classes, colors)
+                if name.strip():
+                    self.class_groups[name.strip()] = group
+
+    @staticmethod
+    def _normalize_class_group(classes, colors=None):
+        from ui.class_list_widget import get_palette_color
+
+        colors = colors if isinstance(colors, dict) else {}
+        clean_classes = []
+        clean_colors = {}
+        for value in classes if isinstance(classes, list) else []:
+            name = str(value).strip()
+            if not name or name in clean_classes:
+                continue
+            clean_classes.append(name)
+            color = QColor(colors.get(name, ""))
+            if not color.isValid():
+                color = get_palette_color(len(clean_classes) - 1)
+            clean_colors[name] = color.name()
+        return {"classes": clean_classes, "colors": clean_colors}
+
+    def _persist_class_groups(self):
+        settings = self._class_settings()
+        settings.setValue("class_groups/data", encode_class_groups(self.class_groups))
+        settings.sync()
+
+    def _apply_class_group(self, group_name, notify=True):
+        """用类别组完整覆盖项目类别；安全迁移由统一事务层处理。"""
+        group = self.class_groups.get(group_name)
+        if not group or not group.get("classes"):
+            if notify:
+                DialogOver(self, "所选类别组为空或不存在。", "类别组", "warning")
+            return False
+
+        if not self.current_dir:
+            settings = self._class_settings()
+            settings.setValue("class_groups/pending_once", group_name)
+            settings.sync()
+            return True
+
+        if not self._replace_project_classes(group["classes"], group.get("colors", {}), "覆盖类别组"):
+            return False
+
+        if notify:
+            DialogOver(
+                self,
+                f"类别组“{group_name}”已覆盖当前项目，共 {len(group['classes'])} 个类别。",
+                "类别组",
+                "success",
+            )
+        return True
+
+    def _apply_pending_class_group(self):
+        settings = self._class_settings()
+        group_name = settings.value("class_groups/pending_once", "")
+        if not group_name:
+            return False
+        if group_name not in self.class_groups:
+            settings.setValue("class_groups/pending_once", "")
+            return False
+        if not self._apply_class_group(group_name, notify=False):
+            return False
+        settings.setValue("class_groups/pending_once", "")
+        settings.setValue("class_groups/last_selected", group_name)
+        settings.sync()
+        self.statusBar.showMessage(f"类别组“{group_name}”已覆盖加载到当前项目", 5000)
+        return True
+
+    def _scene_class_counts(self):
+        counts = Counter()
+        for item in self.scene.items():
+            if isinstance(item, (RectShape, PolyShape, PointShape, RotatedRectShape, PoseShape)):
+                label = str(getattr(item, "label", "")).strip()
+                if label and not getattr(item, "is_temp", False):
+                    counts[label] += 1
+        return counts
+
+    def _replace_project_classes(self, new_classes, colors, operation_title):
+        if not self.current_dir:
+            return False
+
+        new_classes = list(new_classes)
+        scene_missing = {
+            name: count
+            for name, count in self._scene_class_counts().items()
+            if name not in new_classes
+        }
+        if scene_missing:
+            summary = "、".join(
+                f"{name}（{count} 个）" for name, count in sorted(scene_missing.items())
+            )
+            DialogOver(
+                self,
+                f"以下类别仍被当前画布使用，不能删除或覆盖：{summary}",
+                operation_title,
+                "warning",
+            )
+            return False
+
+        normalized = self._normalize_class_group(new_classes, colors)
+        color_map = normalized["colors"]
+        try:
+            plan = build_category_migration(
+                self.current_dir,
+                self.current_format,
+                self.class_list,
+                new_classes,
+            )
+            commit_category_migration(
+                plan,
+                os.path.join(self.current_dir, "classes.txt"),
+                os.path.join(self.current_dir, "class_colors.json"),
+                color_map,
+            )
+        except CategoryMigrationError as exc:
+            DialogOver(self, str(exc), operation_title, "warning")
+            return False
+
+        preferred = self._class_settings().value("classes/last_selected", "")
+        self.class_list = list(new_classes)
+        self.classListWidget.clear_classes()
+        self.classListWidget.set_working_dir(self.current_dir)
+        for class_name in new_classes:
+            self.classListWidget.add_class(class_name, QColor(color_map[class_name]))
+        self.apply_class_colors_to_scene()
+        self.update_annotation_tree()
+        if preferred not in new_classes:
+            preferred = new_classes[0] if new_classes else ""
+        if preferred:
+            self.classListWidget.select_class(preferred)
+            self._class_settings().setValue("classes/last_selected", preferred)
+        self.request_annotation_status_refresh()
+        return True
+
+    def open_class_group_library(self):
+        settings = self._class_settings()
+        selected_name = settings.value("class_groups/last_selected", "")
+        dialog = ClassGroupLibraryDialog(
+            groups=self.class_groups,
+            project_classes=self.class_list,
+            project_colors=self.classListWidget.get_all_colors(),
+            selected_name=selected_name,
+            has_project=bool(self.current_dir),
+            is_dark=self.is_dark_theme,
+            parent=self,
+        )
+        if dialog.exec() != QDialog.Accepted:
+            return
+
+        self.class_groups = dialog.result_groups()
+        self._persist_class_groups()
+        selected_name = dialog.selected_group_name if dialog.selected_group_name in self.class_groups else ""
+        settings.setValue("class_groups/last_selected", selected_name)
+
+        pending_name = settings.value("class_groups/pending_once", "")
+        pending_group = self.class_groups.get(pending_name, {})
+        if pending_name and (not pending_group or not pending_group.get("classes")):
+            settings.setValue("class_groups/pending_once", "")
+
+        if dialog.apply_requested and selected_name:
+            if self.current_dir:
+                settings.setValue("class_groups/pending_once", "")
+                self._apply_class_group(selected_name)
+            else:
+                settings.setValue("class_groups/pending_once", selected_name)
+                self.statusBar.showMessage(
+                    f"类别组“{selected_name}”将在下次打开项目时覆盖加载",
+                    5000,
+                )
+        settings.sync()
+
+    def _remember_selected_class(self):
+        cls_name = self.classListWidget.get_selected_class()
+        if cls_name:
+            self._class_settings().setValue("classes/last_selected", cls_name)
+
+    def _restore_last_selected_class(self):
+        if not self.class_list:
+            return
+        preferred = self._class_settings().value("classes/last_selected", "")
+        if preferred not in self.class_list:
+            preferred = self.class_list[0]
+        self.classListWidget.select_class(preferred)
 
     def on_predict_clicked(self):
         if not getattr(self, 'current_yolo_predictor', None):
@@ -1337,11 +1797,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             return
 
         # 获取当前勾选的所有图片路径
-        checked_paths = []
-        for i in range(self.listFiles.count()):
-            item = self.listFiles.item(i)
-            if item and item.checkState() == Qt.Checked:
-                checked_paths.append(item.text())
+        checked_paths = self._checked_visible_paths()
 
         if checked_paths:
             # YOLO 批量预测逻辑
@@ -1387,6 +1843,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     self.apply_class_colors_to_scene()
                     self.update_annotation_tree()
                     self.push_state()
+
+                self.request_annotation_status_refresh(checked_paths)
 
                 DialogOver(self, f"YOLO 批量预测完成！已成功处理 {processed}/{total} 张图片并自动保存。", "批量预测成功", "success")
                 self.statusBar.showMessage(f"批量预测完成！处理了 {processed} 张图片", 5000)
@@ -1639,6 +2097,32 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if cls_name not in self.class_list:
             self.class_list.append(cls_name)
             self.save_classes()
+        self.classListWidget.select_class(cls_name)
+        self._remember_selected_class()
+
+    def _on_class_deleted_from_widget(self, cls_name):
+        """删除未被当前格式标注使用的项目类别。"""
+        if cls_name not in self.class_list:
+            return
+        reply = QMessageBox.question(
+            self,
+            "删除项目类别",
+            f"确定删除类别“{cls_name}”吗？\n如果该类别仍被标注使用，操作会被安全阻止。",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        new_classes = [name for name in self.class_list if name != cls_name]
+        existing_colors = self.classListWidget.get_all_colors()
+        colors = {
+            name: existing_colors[name].name()
+            for name in new_classes
+            if name in existing_colors and existing_colors[name].isValid()
+        }
+        if self._replace_project_classes(new_classes, colors, "删除项目类别"):
+            self.statusBar.showMessage(f"已删除项目类别“{cls_name}”", 4000)
 
     def _on_class_renamed_from_widget(self, old_name, new_name):
         """从 ClassListWidget 重命名类别的回调"""
@@ -1917,11 +2401,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             return
 
         # 收集所有勾选的文件
-        checked_paths = []
-        for i in range(self.listFiles.count()):
-            item = self.listFiles.item(i)
-            if item and item.checkState() == Qt.Checked:
-                checked_paths.append(item.text())
+        checked_paths = self._checked_visible_paths()
 
         if len(checked_paths) > 1:
             # 批量处理逻辑
@@ -1974,6 +2454,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     self.apply_class_colors_to_scene()
                     self.update_annotation_tree()
                     self.push_state()
+
+                self.request_annotation_status_refresh(checked_paths)
                 
                 DialogOver(self, f"批量标注完成！成功处理 {processed}/{total} 张图片。", "批量标注", "success")
                 
@@ -2215,6 +2697,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             <li><b>O</b>：切换至 旋转框标注</li>
             <li><b>M</b>：触发 模型预测 (Smart 模式并加载模型时可用)</li>
             <li><b>Del / Backspace</b>：删除当前选中的标注框</li>
+            <li><b style="color:red;">Ctrl + Shift + Delete</b>：清空当前图片的全部标注（保留图片）</li>
             <li><b>F1</b>：打开此帮助文档</li>
         </ul>
         <hr>
@@ -2417,6 +2900,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.class_list.clear()
         self.classListWidget.load_classes(dir_path)
         self.class_list = self.classListWidget.get_class_list()
+        self._restore_last_selected_class()
 
     def save_classes(self):
         if self.current_dir:
@@ -2541,10 +3025,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.chkSelectAll.blockSignals(True)
             self.chkSelectAll.setCheckState(Qt.Checked)
             self.chkSelectAll.blockSignals(False)
-        for i in range(self.listFiles.count()):
-            item = self.listFiles.item(i)
-            if item:
-                item.setCheckState(check_state)
+        for item in self._visible_items():
+            item.setCheckState(check_state)
         self.listFiles.blockSignals(False)
         self.update_selected_count()
 
@@ -2552,11 +3034,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.update_selected_count()
 
     def update_selected_count(self):
-        total = self.listFiles.count()
+        visible_items = self._visible_items()
+        total = len(visible_items)
         checked = 0
-        for i in range(total):
-            item = self.listFiles.item(i)
-            if item and item.checkState() == Qt.Checked:
+        for item in visible_items:
+            if item.checkState() == Qt.Checked:
                 checked += 1
                 
         self.labelSelectedCount.setText(f"(已选 {checked}/{total})")
@@ -2565,6 +3047,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         has_items = total > 0
         self.chkSelectAll.setEnabled(has_items)
         self.btnDeleteFiles.setEnabled(has_items)
+        self.btnDeleteCheckedAnnotations.setEnabled(checked > 0)
+        self.btnClearCurrentAnnotations.setEnabled(bool(self.current_image_path))
+        self.actionClearCurrentAnnotations.setEnabled(bool(self.current_image_path))
         
         self.chkSelectAll.blockSignals(True)
         if total == 0:
@@ -2584,18 +3069,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.current_dir = dir_path
             self.listFiles.clear()
             self.load_classes(dir_path)
-            self.listFiles.blockSignals(True)
-            for f in os.listdir(dir_path):
-                if f.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp')):
-                    item = QListWidgetItem(os.path.join(dir_path, f))
-                    item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-                    item.setCheckState(Qt.Unchecked)
-                    self.listFiles.addItem(item)
-            self.listFiles.blockSignals(False)
-            self.update_selected_count()
-
-            if self.listFiles.count() > 0:
-                self.listFiles.setCurrentRow(0)
+            self._apply_pending_class_group()
+            self._populate_file_list(dir_path)
 
     # def update_model_status(self, success, msg):
     #     self.helpLabel.setText(msg)
@@ -2621,7 +3096,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     def show_file_list_context_menu(self, pos):
         """显示文件列表右键菜单"""
-        selected_items = self.listFiles.selectedItems()
+        clicked_item = self.listFiles.itemAt(pos)
+        if clicked_item is not None and not clicked_item.isSelected():
+            self.listFiles.clearSelection()
+            clicked_item.setSelected(True)
+            self.listFiles.setCurrentItem(clicked_item)
+        selected_items = [item for item in self.listFiles.selectedItems() if not item.isHidden()]
         if not selected_items:
             return
 
@@ -2631,19 +3111,163 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             menu.setStyleSheet("QMenu { background-color: #2b2b2b; color: #fff; border: 1px solid #444; }")
         
         count = len(selected_items)
+        confirmable_items = [
+            item for item in selected_items
+            if item.data(STATUS_ROLE) == STATUS_UNMARKED
+        ]
+        confirmed_items = [
+            item for item in selected_items
+            if item.data(STATUS_ROLE) == STATUS_CONFIRMED_EMPTY
+        ]
+        confirm_action = menu.addAction(f"确认无目标（{len(confirmable_items)}）")
+        confirm_action.setEnabled(bool(confirmable_items))
+        undo_confirm_action = menu.addAction(f"撤销无目标（{len(confirmed_items)}）")
+        undo_confirm_action.setEnabled(bool(confirmed_items))
+        menu.addSeparator()
+        delete_annotations_action = menu.addAction(f"仅删除选中项的当前格式标记（{count}）")
+        delete_annotations_action.setIcon(QIcon("ui/icon/trash.svg"))
         delete_action = menu.addAction(f"删除选中的 {count} 个文件")
         delete_action.setIcon(QIcon("ui/icon/trash.svg"))
         
         action = menu.exec(self.listFiles.mapToGlobal(pos))
-        if action == delete_action:
+        if action == confirm_action:
+            self._set_confirmed_empty(confirmable_items, True)
+        elif action == undo_confirm_action:
+            self._set_confirmed_empty(confirmed_items, False)
+        elif action == delete_annotations_action:
+            self.delete_annotations_for_items(selected_items)
+        elif action == delete_action:
             self.delete_selected_files(selected_items)
+
+    def _reset_current_annotation_view(self):
+        self.scene.clear_shapes()
+        self.update_annotation_tree()
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self.push_state()
+        self.update_undo_redo_buttons()
+        self._annotation_loaded_path = self._canonical_path(self.current_image_path)
+        self._annotation_loaded_format = self.current_format
+        self._annotation_load_ok = True
+
+    def clear_current_annotations(self):
+        if not self.current_image_path:
+            DialogOver(self, "请先打开一张图片。", "清空当前标记", "warning")
+            return
+
+        image_path = self.current_image_path
+        annotation_file = annotation_path(image_path, self.current_format)
+        has_shapes = bool(Exporter.extract_shapes(self.scene))
+        is_confirmed_empty = self._canonical_path(image_path) in self._confirmed_empty_paths
+        if not has_shapes and not os.path.exists(annotation_file) and not is_confirmed_empty:
+            self.statusBar.showMessage("当前图片没有可删除的标记", 3000)
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "清空当前图片标记",
+            f"确定清空当前图片的 {self.current_format.upper()} 标记吗？\n"
+            "只会删除标记文件并清空画布，不会删除图片。此操作不可撤销。",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        result = delete_annotation_files([image_path], self.current_format)
+        if result.failed:
+            DialogOver(self, f"删除标记失败：{result.failed[0][1]}", "清空当前标记", "danger")
+            return
+
+        self._confirmed_empty_paths.discard(self._canonical_path(image_path))
+        self._persist_confirmed_empty_paths()
+        self._reset_current_annotation_view()
+        self.request_annotation_status_refresh([image_path])
+        self.statusBar.showMessage("当前图片标记已清空，图片文件已保留", 4000)
+
+    def delete_annotations_for_items(self, items):
+        items = [item for item in items if item and not item.isHidden()]
+        image_paths = list(dict.fromkeys(self._item_path(item) for item in items))
+        if not image_paths:
+            DialogOver(self, "请先勾选要删除标记的图片。", "删除勾选标记", "warning")
+            return
+
+        existing_count = sum(
+            os.path.exists(annotation_path(path, self.current_format)) for path in image_paths
+        )
+        current_selected = self.current_image_path in image_paths
+        current_has_shapes = current_selected and bool(Exporter.extract_shapes(self.scene))
+        confirmed_count = sum(
+            self._canonical_path(path) in self._confirmed_empty_paths for path in image_paths
+        )
+        if existing_count == 0 and not current_has_shapes and confirmed_count == 0:
+            self.statusBar.showMessage("勾选图片没有当前格式的标记文件", 3000)
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "删除勾选图片标记",
+            f"确定删除 {len(image_paths)} 张勾选图片的 {self.current_format.upper()} 标记吗？\n"
+            f"检测到 {existing_count} 个标记文件。图片文件会全部保留，此操作不可撤销。",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        result = delete_annotation_files(image_paths, self.current_format)
+        failed_targets = {self._canonical_path(path) for path, _reason in result.failed}
+        successful_images = [
+            path
+            for path in image_paths
+            if self._canonical_path(annotation_path(path, self.current_format)) not in failed_targets
+        ]
+        for path in successful_images:
+            self._confirmed_empty_paths.discard(self._canonical_path(path))
+        self._persist_confirmed_empty_paths()
+
+        if self.current_image_path in successful_images:
+            self._reset_current_annotation_view()
+
+        successful_keys = {self._canonical_path(path) for path in successful_images}
+        for item in items:
+            if self._canonical_path(self._item_path(item)) in successful_keys:
+                item.setCheckState(Qt.Unchecked)
+        self.update_selected_count()
+        self.request_annotation_status_refresh(successful_images)
+
+        if result.failed:
+            details = "；".join(
+                f"{os.path.basename(path)}：{reason}" for path, reason in result.failed[:3]
+            )
+            DialogOver(
+                self,
+                f"已删除 {len(result.removed)} 个标记文件，另有 {len(result.failed)} 个失败：{details}",
+                "删除勾选标记",
+                "danger",
+            )
+        else:
+            self.statusBar.showMessage(
+                f"已删除 {len(result.removed)} 个标记文件；所有图片均已保留",
+                5000,
+            )
+
+    def delete_checked_annotations(self):
+        checked_items = [
+            item for item in self._visible_items() if item.checkState() == Qt.Checked
+        ]
+        if not checked_items:
+            DialogOver(self, "请先勾选要删除标记的图片。", "删除勾选标记", "warning")
+            return
+        self.delete_annotations_for_items(checked_items)
 
     def delete_selected_files(self, items):
         """批量删除选中的图片及其对应的标签文件"""
         count = len(items)
 
         # 记录需要删除的路径
-        paths_to_delete = [item.text() for item in items]
+        paths_to_delete = [self._item_path(item) for item in items if item and not item.isHidden()]
+        items = [item for item in items if item and not item.isHidden()]
         
         # 如果当前正在查看的文件被删除了，需要切换
         current_deleted = self.current_image_path in paths_to_delete
@@ -2657,6 +3281,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 self.scene.removeItem(self.scene.img_item)
             self.scene.img_item = None
             self.current_image_path = None
+            self._annotation_loaded_path = None
+            self._annotation_loaded_format = None
+            self._annotation_load_ok = True
 
         deleted_count = 0
         for item, img_path in zip(items, paths_to_delete):
@@ -2673,6 +3300,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                         os.remove(label_path)
                 
                 # 从列表中移除
+                self._file_items.pop(self._canonical_path(img_path), None)
+                self._confirmed_empty_paths.discard(self._canonical_path(img_path))
                 row = self.listFiles.row(item)
                 self.listFiles.takeItem(row)
                 
@@ -2682,16 +3311,17 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         # 恢复信号
         self.listFiles.currentItemChanged.connect(self.on_file_selected)
+        self._persist_confirmed_empty_paths()
         self.update_selected_count()
+        self._update_file_progress()
+        self.request_annotation_status_refresh()
 
         if current_deleted:
             self.statusBar.showMessage(f"已删除 {deleted_count} 个文件，当前预览已清除", 3000)
             # 如果列表还有文件，自动选中并加载第一项或当前项
-            if self.listFiles.count() > 0:
-                current_row = self.listFiles.currentRow()
-                if current_row < 0:
-                    current_row = 0
-                item = self.listFiles.item(current_row)
+            visible_items = self._visible_items()
+            if visible_items:
+                item = visible_items[0]
                 self.listFiles.setCurrentItem(item)
                 # 手动触发一次加载
                 self.on_file_selected(item, None)
@@ -2701,9 +3331,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     def delete_checked_files(self):
         # Find all checked items
         checked_items = []
-        for i in range(self.listFiles.count()):
-            item = self.listFiles.item(i)
-            if item and item.checkState() == Qt.Checked:
+        for item in self._visible_items():
+            if item.checkState() == Qt.Checked:
                 checked_items.append(item)
                 
         if not checked_items:
@@ -2726,8 +3355,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.auto_save_annotation()
 
         if current:
-            path = current.text()
+            path = self._item_path(current)
             self.current_image_path = path
+            self.btnClearCurrentAnnotations.setEnabled(True)
+            self.actionClearCurrentAnnotations.setEnabled(True)
             self.scene.load_image(path)
             self.view.fitInView(self.scene.sceneRect(), Qt.KeepAspectRatio)
             self.load_annotations(path)
@@ -2759,32 +3390,42 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     def auto_save_annotation(self):
         if not self.current_image_path or not self.scene.img_item: return
         shapes_data = Exporter.extract_shapes(self.scene)
-        base_name = os.path.splitext(self.current_image_path)[0]
 
         if not shapes_data:
-            # 清理可能存在的空标注文件
-            for ext in [".json", ".txt", ".xml"]:
-                out_path = base_name + ext
-                if os.path.exists(out_path):
-                    try:
-                        os.remove(out_path)
-                        print(f"自动删除空标注文件: {out_path}")
-                    except Exception as e:
-                        print(f"自动删除空标注文件失败: {out_path}, {e}")
+            try:
+                removal = remove_empty_annotation(
+                    self.current_image_path,
+                    self.current_format,
+                    self._annotation_loaded_path,
+                    self._annotation_loaded_format,
+                    self._annotation_load_ok,
+                )
+            except OSError as e:
+                print(f"自动删除空标注文件失败: {e}")
+                return
+            if not removal.allowed:
+                self.statusBar.showMessage("标注加载失败，已跳过空画布自动保存以保护原文件", 5000)
+                return
+            if removal.removed:
+                print(f"自动删除空标注文件: {removal.path}")
+            self.request_annotation_status_refresh([self.current_image_path])
             return
 
         img_rect = self.scene.img_item.pixmap().rect()
 
         try:
             if self.current_format == "json":
-                out_path = base_name + ".json"
+                out_path = annotation_path(self.current_image_path, "json")
                 Exporter.save_json(out_path, self.current_image_path, img_rect.width(), img_rect.height(), shapes_data)
             elif self.current_format == "yolo":
-                out_path = base_name + ".txt"
+                out_path = annotation_path(self.current_image_path, "yolo")
                 Exporter.save_yolo(out_path, img_rect.width(), img_rect.height(), shapes_data, self.class_list)
             elif self.current_format == "xml":
-                out_path = base_name + ".xml"
+                out_path = annotation_path(self.current_image_path, "xml")
                 Exporter.save_xml(out_path, self.current_image_path, img_rect.width(), img_rect.height(), shapes_data)
+            self._clear_confirmed_empty(self.current_image_path)
+            self._annotation_load_ok = True
+            self.request_annotation_status_refresh([self.current_image_path])
         except Exception as e:
             print(f"自动保存失败: {str(e)}")
 
@@ -2802,6 +3443,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if self.current_image_path:
             self.scene.clear_shapes()
             self.load_annotations(self.current_image_path)
+        self.request_annotation_status_refresh()
         DialogOver(self, f"当前保存及读取格式变为 {format_type.upper()}", "格式切换", "info")
 
     def load_annotations(self, image_path):
@@ -2811,12 +3453,29 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         img_h = self.scene.img_item.pixmap().height()
         base_path = os.path.splitext(image_path)[0]
 
-        if self.current_format == "json":
-            self._load_json(base_path + ".json")
+        inspection = inspect_annotation(
+            image_path,
+            self.current_format,
+            self._canonical_path(image_path) in self._confirmed_empty_paths,
+        )
+        if inspection.status == STATUS_INVALID:
+            loaded = False
+        elif self.current_format == "json":
+            loaded = self._load_json(base_path + ".json")
         elif self.current_format == "yolo":
-            self._load_yolo(base_path + ".txt", img_w, img_h)
+            loaded = self._load_yolo(base_path + ".txt", img_w, img_h)
         elif self.current_format == "xml":
-            self._load_xml(base_path + ".xml")
+            loaded = self._load_xml(base_path + ".xml")
+        else:
+            loaded = False
+        self._annotation_loaded_path = self._canonical_path(image_path)
+        self._annotation_loaded_format = self.current_format
+        self._annotation_load_ok = bool(loaded)
+        if not loaded:
+            reason = inspection.reason if inspection.status == STATUS_INVALID else "无法加载标注内容"
+            self.statusBar.showMessage(f"当前标注文件解析失败，已启用原文件保护：{reason}", 5000)
+        self.request_annotation_status_refresh([image_path])
+        return self._annotation_load_ok
 
     def _add_shape_to_scene(self, shape, label):
         """往画板内添加加载出来的轮廓并同步历史类别"""
@@ -2828,7 +3487,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.scene.addItem(shape)
 
     def _load_json(self, json_path):
-        if not os.path.exists(json_path): return
+        if not os.path.exists(json_path): return True
         try:
             with open(json_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -2882,11 +3541,13 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 else:
                     continue
                 self._add_shape_to_scene(shape, label)
+            return True
         except Exception as e:
             print(f"加载 JSON 标注失败: {e}")
+            return False
 
     def _load_yolo(self, txt_path, img_w, img_h):
-        if not os.path.exists(txt_path): return
+        if not os.path.exists(txt_path): return True
         import math  # 局部导入数学库，用于逆向推导
         try:
             with open(txt_path, "r", encoding="utf-8") as f:
@@ -2967,12 +3628,14 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
                 if shape is not None:
                     self._add_shape_to_scene(shape, label)
+            return True
         except Exception as e:
             print(f"加载 YOLO 标注失败: {e}")
+            return False
 
     def _load_xml(self, xml_path):
         import xml.etree.ElementTree as ET
-        if not os.path.exists(xml_path): return
+        if not os.path.exists(xml_path): return True
         try:
             tree = ET.parse(xml_path)
             root = tree.getroot()
@@ -2984,8 +3647,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     xmax, ymax = float(bndbox.find("xmax").text), float(bndbox.find("ymax").text)
                     shape = RectShape(QRectF(xmin, ymin, xmax - xmin, ymax - ymin), label)
                     self._add_shape_to_scene(shape, label)
+            return True
         except Exception as e:
             print(f"加载 XML 标注失败: {e}")
+            return False
 
     def save_annotation(self, format_type):
         if not self.current_image_path or not self.scene.img_item:
@@ -2993,20 +3658,26 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             DialogOver(self, "请先在左侧树形目录中打开图片", "操作错误", "warning")
             return
         shapes_data = Exporter.extract_shapes(self.scene)
-        base_name = os.path.splitext(self.current_image_path)[0]
 
         if not shapes_data:
-            deleted_any = False
-            for ext in [".json", ".txt", ".xml"]:
-                out_path = base_name + ext
-                if os.path.exists(out_path):
-                    try:
-                        os.remove(out_path)
-                        deleted_any = True
-                        print(f"手动删除空标注文件: {out_path}")
-                    except Exception as e:
-                        print(f"手动删除空标注文件失败: {out_path}, {e}")
-            if deleted_any:
+            try:
+                removal = remove_empty_annotation(
+                    self.current_image_path,
+                    format_type,
+                    self._annotation_loaded_path,
+                    self._annotation_loaded_format,
+                    self._annotation_load_ok,
+                )
+            except OSError as e:
+                DialogOver(self, f"删除空标注文件失败：{e}", "保存出错", "danger")
+                return
+            if not removal.allowed:
+                DialogOver(self, "标注文件加载失败，已禁止空画布删除以保护原文件。", "标注保护", "warning")
+                return
+            if removal.removed:
+                print(f"手动删除空标注文件: {removal.path}")
+            self.request_annotation_status_refresh([self.current_image_path])
+            if removal.removed:
                 DialogOver(self, "检测到当前无标注信息，已清除对应的空标注文件！", "提示", "warning")
             else:
                 DialogOver(self, "当前界面没有标注信息，无需保存！", "提示", "warning")
@@ -3016,15 +3687,18 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         try:
             if format_type == "json":
-                out_path = base_name + ".json"
+                out_path = annotation_path(self.current_image_path, "json")
                 Exporter.save_json(out_path, self.current_image_path, img_rect.width(), img_rect.height(), shapes_data)
             elif format_type == "yolo":
-                out_path = base_name + ".txt"
+                out_path = annotation_path(self.current_image_path, "yolo")
                 Exporter.save_yolo(out_path, img_rect.width(), img_rect.height(), shapes_data, self.class_list)
             elif format_type == "xml":
-                out_path = base_name + ".xml"
+                out_path = annotation_path(self.current_image_path, "xml")
                 Exporter.save_xml(out_path, self.current_image_path, img_rect.width(), img_rect.height(), shapes_data)
 
+            self._clear_confirmed_empty(self.current_image_path)
+            self._annotation_load_ok = True
+            self.request_annotation_status_refresh([self.current_image_path])
             DialogOver(self, f"标注文件保存/更新成功！", "保存成功", "success")
             print(f"标注文件已保存到: {out_path}")
         except Exception as e:
@@ -3032,6 +3706,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     def closeEvent(self, event):
         self.auto_save_annotation()
+        if self._status_worker is not None and self._status_worker.isRunning():
+            self._status_worker.requestInterruption()
+            self._status_worker.wait()
         self.sam_client.cleanup()
 
         # 记录上次的状态
@@ -3054,27 +3731,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         if last_dir and os.path.exists(last_dir):
             self.current_dir = last_dir
-            self.listFiles.clear()
             self.load_classes(last_dir)
-            self.listFiles.blockSignals(True)
-            target_row = -1
-            for f in os.listdir(last_dir):
-                if f.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp')):
-                    full_path = os.path.join(last_dir, f)
-                    item = QListWidgetItem(full_path)
-                    item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-                    item.setCheckState(Qt.Unchecked)
-                    self.listFiles.addItem(item)
-                    if last_image and os.path.normpath(full_path) == os.path.normpath(last_image):
-                        target_row = self.listFiles.count() - 1
-            self.listFiles.blockSignals(False)
-            self.update_selected_count()
-
-            if self.listFiles.count() > 0:
-                if target_row != -1:
-                    self.listFiles.setCurrentRow(target_row)
-                else:
-                    self.listFiles.setCurrentRow(0)
+            self._apply_pending_class_group()
+            self._populate_file_list(last_dir, last_image)
 
     def keyPressEvent(self, event):
         key = event.key()
@@ -3087,13 +3746,23 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.undo()
 
         if key == Qt.Key_D or key == Qt.Key_Right:
-            current_idx = self.listFiles.currentRow()
-            if current_idx < self.listFiles.count() - 1:
-                self.listFiles.setCurrentRow(current_idx + 1)
+            visible_items = self._visible_items()
+            current_item = self.listFiles.currentItem()
+            if current_item in visible_items:
+                current_idx = visible_items.index(current_item)
+                if current_idx < len(visible_items) - 1:
+                    self.listFiles.setCurrentItem(visible_items[current_idx + 1])
+            elif visible_items:
+                self.listFiles.setCurrentItem(visible_items[0])
         elif key == Qt.Key_A or key == Qt.Key_Left:
-            current_idx = self.listFiles.currentRow()
-            if current_idx > 0:
-                self.listFiles.setCurrentRow(current_idx - 1)
+            visible_items = self._visible_items()
+            current_item = self.listFiles.currentItem()
+            if current_item in visible_items:
+                current_idx = visible_items.index(current_item)
+                if current_idx > 0:
+                    self.listFiles.setCurrentItem(visible_items[current_idx - 1])
+            elif visible_items:
+                self.listFiles.setCurrentItem(visible_items[-1])
         elif key == Qt.Key_Return or key == Qt.Key_Enter or key == Qt.Key_Escape:
             # 取消所有选中状态 (退出编辑模式)
             for item in self.scene.selectedItems():

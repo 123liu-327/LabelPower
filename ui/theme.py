@@ -306,6 +306,26 @@ QLabel { color: #cbd5e1; background: transparent; }
     color: #22C55E;
 }
 
+#btnClearCurrentAnnotations, #btnDeleteCheckedAnnotations {
+    background-color: rgba(239, 68, 68, 0.08);
+    border: 1px solid #7F1D1D;
+    color: #FCA5A5;
+    border-radius: 5px;
+    padding: 4px 8px;
+    font-weight: 600;
+    font-size: 11px;
+}
+#btnClearCurrentAnnotations:hover, #btnDeleteCheckedAnnotations:hover {
+    background-color: rgba(239, 68, 68, 0.2);
+    border-color: #EF4444;
+    color: #FEE2E2;
+}
+#btnClearCurrentAnnotations:disabled, #btnDeleteCheckedAnnotations:disabled {
+    background-color: transparent;
+    border-color: #334155;
+    color: #475569;
+}
+
 #btnDatasetTool {
     background-color: transparent;
     color: #94A3B8;
@@ -360,6 +380,17 @@ QLabel { color: #cbd5e1; background: transparent; }
 }
 
 /* Class List Widget */
+#btnOpenClassGroupLibrary {
+    background-color: rgba(59, 130, 246, 0.10);
+    color: #60A5FA;
+    border: 1px solid #3B82F6;
+    border-radius: 7px;
+    padding: 3px;
+}
+#btnOpenClassGroupLibrary:hover {
+    background-color: #2563EB;
+    border-color: #60A5FA;
+}
 #classAddBtn {
     background-color: #1E293B;
     color: #22C55E;
@@ -745,6 +776,26 @@ QLabel { color: #334155; background: transparent; }
     color: #16a34a;
 }
 
+#btnClearCurrentAnnotations, #btnDeleteCheckedAnnotations {
+    background-color: #FFF7F7;
+    border: 1px solid #FECACA;
+    color: #B91C1C;
+    border-radius: 5px;
+    padding: 4px 8px;
+    font-weight: 600;
+    font-size: 11px;
+}
+#btnClearCurrentAnnotations:hover, #btnDeleteCheckedAnnotations:hover {
+    background-color: #FEE2E2;
+    border-color: #EF4444;
+    color: #991B1B;
+}
+#btnClearCurrentAnnotations:disabled, #btnDeleteCheckedAnnotations:disabled {
+    background-color: transparent;
+    border-color: #E2E8F0;
+    color: #CBD5E1;
+}
+
 #btnDatasetTool {
     background-color: transparent;
     color: #64748B;
@@ -799,6 +850,17 @@ QLabel { color: #334155; background: transparent; }
 }
 
 /* Class List Widget */
+#btnOpenClassGroupLibrary {
+    background-color: #EFF6FF;
+    color: #2563EB;
+    border: 1px solid #3B82F6;
+    border-radius: 7px;
+    padding: 3px;
+}
+#btnOpenClassGroupLibrary:hover {
+    background-color: #DBEAFE;
+    border-color: #2563EB;
+}
 #classAddBtn {
     background-color: #F1F5F9;
     color: #22C55E;

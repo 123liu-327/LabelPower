@@ -3,16 +3,95 @@ import torch
 import numpy as np
 import cv2
 import queue
+import inspect
+import sys
+import traceback
+import types
 from PySide6.QtCore import QObject, QThread, Signal
 from PIL import Image
 
 import os
 
-try:
-    from sam3.model_builder import build_sam3_image_model
-    from sam3.model.sam3_image_processor import Sam3Processor
-except ImportError:
-    pass
+build_sam3_image_model = None
+Sam3Processor = None
+SAM3_IMPORT_ERROR = None
+SAM3_EDT_FALLBACK_ACTIVE = False
+
+
+def _edt_opencv_fallback(data):
+    """Windows fallback matching SAM3's batched cv2-style EDT contract."""
+    if data.dim() != 3:
+        raise ValueError("SAM3 EDT 输入必须为 [B, H, W]")
+    device = data.device
+    masks = data.detach().to("cpu").numpy().astype(np.uint8, copy=False)
+    distances = np.stack(
+        [cv2.distanceTransform(mask, cv2.DIST_L2, cv2.DIST_MASK_PRECISE) for mask in masks]
+    ).astype(np.float32, copy=False)
+    return torch.from_numpy(distances).to(device=device)
+
+
+def _install_sam3_windows_edt_fallback():
+    """Avoid importing unsupported native Triton binaries on Windows."""
+    global SAM3_EDT_FALLBACK_ACTIVE
+    if sys.platform != "win32":
+        return False
+    module_name = "sam3.model.edt"
+    module = types.ModuleType(module_name)
+    module.edt_triton = _edt_opencv_fallback
+    module.__doc__ = "OpenCV EDT compatibility fallback for native Windows."
+    sys.modules[module_name] = module
+    SAM3_EDT_FALLBACK_ACTIVE = True
+    return True
+
+
+def _load_sam3_components():
+    """Import SAM3 lazily so a transient/optional import failure is actionable."""
+    global build_sam3_image_model, Sam3Processor, SAM3_IMPORT_ERROR
+    if build_sam3_image_model is not None and Sam3Processor is not None:
+        return build_sam3_image_model, Sam3Processor
+    try:
+        _install_sam3_windows_edt_fallback()
+        from sam3.model_builder import build_sam3_image_model as builder
+        from sam3.model.sam3_image_processor import Sam3Processor as processor_cls
+    except Exception as exc:
+        SAM3_IMPORT_ERROR = exc
+        raise RuntimeError(
+            f"SAM3 组件导入失败（{type(exc).__name__}: {exc}）。"
+            "请确认当前运行环境已安装官方 sam3 及其依赖。"
+        ) from exc
+    build_sam3_image_model = builder
+    Sam3Processor = processor_cls
+    SAM3_IMPORT_ERROR = None
+    return builder, processor_cls
+
+
+def _sam3_builder_kwargs(builder, checkpoint_path, device):
+    parameters = inspect.signature(builder).parameters
+    kwargs = {"checkpoint_path": checkpoint_path}
+    if "device" in parameters:
+        kwargs["device"] = device
+    if "load_from_HF" in parameters:
+        kwargs["load_from_HF"] = False
+    if "eval_mode" in parameters:
+        kwargs["eval_mode"] = True
+    if "enable_inst_interactivity" in parameters:
+        kwargs["enable_inst_interactivity"] = True
+    return kwargs
+
+
+def _format_sam3_load_error(exc):
+    detail = str(exc).strip() or repr(exc)
+    lowered = detail.lower()
+    if isinstance(exc, torch.cuda.OutOfMemoryError) or "out of memory" in lowered:
+        return (
+            "SAM3 加载失败：GPU 显存不足。请关闭占用显存的程序后重试；"
+            "RTX 4060 8GB 建议加载前至少保留约 6GB 可用显存。"
+        )
+    if isinstance(exc, (ModuleNotFoundError, ImportError)) or "组件导入失败" in detail:
+        return f"SAM3 加载失败：{detail}"
+    if "missing key" in lowered or "unexpected key" in lowered or "size mismatch" in lowered:
+        return "SAM3 加载失败：权重与当前官方 sam3 版本不匹配。请使用同一版本发布的 checkpoint。"
+    return f"SAM3 加载失败（{type(exc).__name__}）：{detail}"
 
 try:
     from sam2.build_sam import build_sam2
@@ -25,7 +104,6 @@ torch.backends.cudnn.allow_tf32 = True
 
 
 # ============== SAM Model Map ==============
-import sys
 
 # 设置一个更加通用的模型权重基准目录
 # 优先从当前项目根目录下的 weights 文件夹寻找，如果没有则回退到硬编码路径
@@ -105,12 +183,26 @@ class Sam3ModelLoadWorker(QThread):
 
     def run(self):
         try:
-            model = build_sam3_image_model(checkpoint_path=self.checkpoint_path, enable_inst_interactivity=True)
-            model.to("cuda")
-            processor = Sam3Processor(model)
-            self.loaded.emit(model, processor, True, "模型加载成功")
-        except Exception as e:
-            self.loaded.emit(None, None, False, str(e))
+            if not torch.cuda.is_available():
+                raise RuntimeError("未检测到可用的 CUDA GPU，当前 SAM3 推理流程需要 CUDA。")
+            if not os.path.isfile(self.checkpoint_path):
+                raise FileNotFoundError(f"SAM3 权重不存在：{self.checkpoint_path}")
+
+            builder, processor_cls = _load_sam3_components()
+            torch.cuda.empty_cache()
+            device = "cuda"
+            kwargs = _sam3_builder_kwargs(builder, self.checkpoint_path, device)
+            model = builder(**kwargs)
+            if "device" not in kwargs:
+                model.to(device)
+            model.eval()
+            processor = processor_cls(model)
+            self.loaded.emit(model, processor, True, "SAM3 模型加载成功")
+        except Exception as exc:
+            traceback.print_exc()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            self.loaded.emit(None, None, False, _format_sam3_load_error(exc))
 
 
 class Sam3InferenceWorker(QThread):

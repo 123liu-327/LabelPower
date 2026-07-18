@@ -316,6 +316,7 @@ python main.py
 - **M**: Trigger YOLO model pre-inference (requires model to be loaded)
 - **E**: Modify category label of the selected shape
 - **Del / Backspace**: Delete selected shape/point
+- **Ctrl + Shift + Delete**: Clear all annotations for the current image (active format only; keeps the image)
 - **Ctrl + Z**: Undo (supports 20 steps)
 - **Ctrl + Y (or Ctrl + Shift + Z)**: Redo
 - **Z / X / C / V**: Fine-tune OBB rotated box angles

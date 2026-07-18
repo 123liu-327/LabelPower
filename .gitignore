@@ -1,14 +1,51 @@
-sam2/
-sam3/
-ultralytics/
-关键点测试/
-整合包/
-界面图片/
-# 忽略 IDE 配置文件
+# Python cache / build output
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE / editor
 .idea/
 .vscode/
 
-# 忽略 Python 缓存文件
-__pycache__/
+# Local secrets and machine-specific config
+.env
+.env.*
+*.local
 
+# Model weights and downloaded AI assets
+labelpaw/weights/
+weights/
+sam2/
+sam3/
+ultralytics/
+*.pt
+*.pth
+*.onnx
+*.engine
+*.safetensors
+
+# Local datasets, generated labels and experiment output
 yolotest/
+datasets/
+runs/
+outputs/
+output/
+关键点测试/
+整合包/
+界面图片/
+
+# Temporary files
+*.tmp
+*.bak
+*.log

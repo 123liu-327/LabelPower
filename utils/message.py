@@ -39,6 +39,7 @@ class DialogOver(QWidget):
     _instanceWidget: queue.Queue = queue.Queue(7)
     _instanceDel: queue.Queue = queue.Queue(7)
     _instanceQueue: queue.Queue = queue.Queue(7)
+    _instances: list = []
     _count: list = [0, 0, 0, 0, 0, 0, 0]
 
     def __new__(cls, *args, **kwargs) -> None:
@@ -47,14 +48,22 @@ class DialogOver(QWidget):
         except ValueError:
             return
         cls._count[_index] = 1
-        cls._instanceWidget.put(_index)
-        cls._instanceDel.put(_index)
         instance = super(DialogOver, cls).__new__(cls)
-        cls._instanceQueue.put(instance)
+        instance._dialog_index = _index
+        instance._slot_released = False
+        cls._instances.append(instance)
         return instance
 
     def __del__(self) -> None:
-        DialogOver._count[DialogOver._instanceDel.get()] = 0
+        self._release_slot()
+
+    def _release_slot(self) -> None:
+        if getattr(self, "_slot_released", True):
+            return
+        index = getattr(self, "_dialog_index", None)
+        if isinstance(index, int) and 0 <= index < len(DialogOver._count):
+            DialogOver._count[index] = 0
+        self._slot_released = True
 
     def __init__(self,
                  parent: QWidget,
@@ -90,16 +99,24 @@ class DialogOver(QWidget):
         textWidth = QFontMetrics(textFont).horizontalAdvance(self.text)
         self.w = max(250, 60 + max(titleWidth, textWidth) + 30)
 
+        screen = parent.screen() if parent is not None else QApplication.primaryScreen()
+        if screen is not None:
+            self.w = min(self.w, max(250, screen.availableGeometry().width() - 60))
+
         # 窗口大小匹配内容 + 阴影边距，避免 UpdateLayeredWindowIndirect 警告
         self.resize(self.w + 20, self.h + 20)
         self._dieTime = _dieTime
 
         # 添加前端级别的高级阴影效果
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setOffset(0, 4)
-        shadow.setBlurRadius(15)
-        shadow.setColor(QColor(0, 0, 0, 40))
-        self.setGraphicsEffect(shadow)
+        # Qt 6.4 on Windows can pass a negative dirty rectangle to
+        # UpdateLayeredWindowIndirect when a shadow extends beyond a
+        # translucent top-level window.
+        if sys.platform != "win32":
+            shadow = QGraphicsDropShadowEffect(self)
+            shadow.setOffset(0, 4)
+            shadow.setBlurRadius(15)
+            shadow.setColor(QColor(0, 0, 0, 40))
+            self.setGraphicsEffect(shadow)
 
         self.moveDialog()
 
@@ -148,11 +165,9 @@ class DialogOver(QWidget):
         textFont = QFont('Microsoft YaHei', 9)
         iconFont = QFont('Segoe UI Emoji', 14)
 
-        titleWidth = QFontMetrics(titleFont).horizontalAdvance(self.title)
-        textWidth = QFontMetrics(textFont).horizontalAdvance(self.text)
-
-        # 动态计算宽度
-        self.w = max(250, 60 + max(titleWidth, textWidth) + 30)
+        availableTextWidth = max(40, self.w - 75)
+        titleText = QFontMetrics(titleFont).elidedText(self.title, Qt.ElideRight, availableTextWidth)
+        bodyText = QFontMetrics(textFont).elidedText(self.text, Qt.ElideRight, availableTextWidth)
 
         # 绘制背景矩形 (预留阴影边距)
         rect = event.rect()
@@ -171,12 +186,12 @@ class DialogOver(QWidget):
 
         # 画标题
         painter.setFont(titleFont)
-        painter.drawText(60, 18, titleWidth + 10, QFontMetrics(titleFont).height(), Qt.AlignLeft, self.title)
+        painter.drawText(60, 18, availableTextWidth, QFontMetrics(titleFont).height(), Qt.AlignLeft, titleText)
 
         # 画内容
         painter.setFont(textFont)
         painter.setPen(QColor(96, 98, 102))  # 文本颜色用深灰色
-        painter.drawText(60, 38, textWidth + 10, QFontMetrics(textFont).height(), Qt.AlignLeft, self.text)
+        painter.drawText(60, 38, availableTextWidth, QFontMetrics(textFont).height(), Qt.AlignLeft, bodyText)
 
     def moveDialog(self) -> None:
         # 优化 3：定位在主窗口的右上方，并带有顺滑的从右侧滑入动画
@@ -186,27 +201,38 @@ class DialogOver(QWidget):
             # X 坐标 = 主窗口右侧边缘 - 提示框宽度 - 边距
             x = parent_pos.x() + self.parent_widget.width() - self.w - 30
             # Y 坐标 = 主窗口顶部向下偏移 + 堆叠计算
-            y = parent_pos.y() + 60 + (DialogOver._instanceWidget.get() * (self.h + 15))
+            y = parent_pos.y() + 60 + (self._dialog_index * (self.h + 15))
         else:
             x, y = 100, 100
 
-        animation = QPropertyAnimation(self, b"pos", self)
+        screen = self.parent_widget.screen() if self.parent_widget else QApplication.primaryScreen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            x = min(max(x, available.left() + 8), available.right() - self.width() - 8)
+            y = min(max(y, available.top() + 8), available.bottom() - self.height() - 8)
+
+        start_x = x + 40
+        if screen is not None:
+            start_x = min(start_x, screen.availableGeometry().right() - self.width() - 8)
+        self._move_animation = QPropertyAnimation(self, b"pos", self)
         # 从右侧 100 像素外滑入
-        animation.setStartValue(QPoint(x + 100, y))
-        animation.setEndValue(QPoint(x, y))
-        animation.setDuration(600)
-        animation.setEasingCurve(QEasingCurve.OutBack)
-        animation.start()
+        self._move_animation.setStartValue(QPoint(start_x, y))
+        self._move_animation.setEndValue(QPoint(x, y))
+        self._move_animation.setDuration(450)
+        self._move_animation.setEasingCurve(QEasingCurve.OutCubic)
+        self._move_animation.start()
 
     def disDialog(self) -> None:
-        animation = QPropertyAnimation(self, b"windowOpacity", self)
-        animation.setStartValue(1)
-        animation.setEndValue(0)
-        animation.setDuration(self._dieTime)
-        animation.start()
+        self._fade_animation = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade_animation.setStartValue(1)
+        self._fade_animation.setEndValue(0)
+        self._fade_animation.setDuration(self._dieTime)
+        self._fade_animation.start()
 
     def closeDialog(self) -> None:
-        DialogOver._instanceQueue.get()
+        if self in DialogOver._instances:
+            DialogOver._instances.remove(self)
+        self._release_slot()
         self.close()
 
 

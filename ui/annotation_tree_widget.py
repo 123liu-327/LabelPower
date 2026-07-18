@@ -64,12 +64,24 @@ class ClassTreeItemWidget(QWidget):
         self.btnHideAll.clicked.connect(self.toggle_visibility)
         self.btnHideAll.hide()  # Hover only
 
+        # 6. Delete class button (the main window performs the safety check)
+        self.btnDeleteClass = QPushButton()
+        self.btnDeleteClass.setFixedSize(20, 20)
+        self.btnDeleteClass.setFlat(True)
+        self.btnDeleteClass.setCursor(Qt.PointingHandCursor)
+        self.btnDeleteClass.setStyleSheet("border: none; background: transparent; padding: 0;")
+        self.btnDeleteClass.setToolTip("删除项目类别")
+        self.update_delete_icon()
+        self.btnDeleteClass.clicked.connect(self.request_delete)
+        self.btnDeleteClass.hide()
+
         layout.addWidget(self.btnCaret)
         layout.addWidget(self.btnColorDot)
         layout.addWidget(self.lblClassName)
         layout.addWidget(self.lblCount)
         layout.addStretch()
         layout.addWidget(self.btnHideAll)
+        layout.addWidget(self.btnDeleteClass)
 
         self.update_caret_icon()
 
@@ -110,6 +122,14 @@ class ClassTreeItemWidget(QWidget):
         icon_color = QColor("#CBD5E1") if self.parent_tree.is_dark else QColor("#475569")
         colored_icon = self.parent_tree.get_theme_icon(eye_path, icon_color)
         self.btnHideAll.setIcon(colored_icon)
+
+    def update_delete_icon(self):
+        self.btnDeleteClass.setIcon(
+            self.parent_tree.get_theme_icon("ui/icon/trash.svg", QColor("#EF4444"))
+        )
+
+    def request_delete(self):
+        self.parent_tree.class_deleted.emit(self.class_name)
 
     def toggle_visibility(self):
         self.class_visible = not self.class_visible
@@ -179,11 +199,13 @@ class ClassTreeItemWidget(QWidget):
     def enterEvent(self, event):
         self.set_hovered(True)
         self.btnHideAll.show()
+        self.btnDeleteClass.show()
         super().enterEvent(event)
 
     def leaveEvent(self, event):
         self.set_hovered(False)
         self.btnHideAll.hide()
+        self.btnDeleteClass.hide()
         super().leaveEvent(event)
 
 
@@ -303,6 +325,7 @@ class AnnotationTreeWidget(QWidget):
 
     class_added = Signal(str)
     class_renamed = Signal(str, str)
+    class_deleted = Signal(str)
     color_changed = Signal(str, object)
     item_changed = Signal(object)  # 兼容旧 item_changed 信号
     shape_class_reassigned = Signal(object, str)  # (shape, new_class_name) 当点击父类别修改选中图形的类别
@@ -386,6 +409,7 @@ class AnnotationTreeWidget(QWidget):
             if isinstance(parent_widget, ClassTreeItemWidget):
                 parent_widget.update_caret_icon()
                 parent_widget.update_eye_icon()
+                parent_widget.update_delete_icon()
                 
             for j in range(parent_item.childCount()):
                 child_item = parent_item.child(j)
@@ -652,6 +676,17 @@ class AnnotationTreeWidget(QWidget):
         if item.parent():
             return item.parent().data(0, Qt.UserRole)
         return item.data(0, Qt.UserRole)
+
+    def select_class(self, cls_name):
+        """选中指定类别，供类别组加载和上次选择恢复使用。"""
+        item = self._class_items.get(cls_name)
+        if item is None:
+            return False
+        self.treeWidget.clearSelection()
+        item.setSelected(True)
+        self.treeWidget.setCurrentItem(item)
+        self.update_widgets_selection_state()
+        return True
 
     def add_class(self, cls_name, color=None):
         if cls_name in self._class_list:

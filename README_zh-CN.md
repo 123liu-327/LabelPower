@@ -323,6 +323,7 @@ python main.py
 - **M**：使用 YOLO 模型进行推理 (需开启智能辅助并加载对应模型)
 - **E**：修改当前选中的标签类别
 - **Del / Backspace**：删除选中的标注框/点
+- **Ctrl + Shift + Delete**：清空当前图片的全部标注（只删除当前格式标记，保留图片）
 - **Ctrl + Z**：撤销 (支持 20 步)
 - **Ctrl + Y (或 Ctrl + Shift + Z)**：重做
 - **Z / X / C / V**：OBB 旋转框快捷微调角度

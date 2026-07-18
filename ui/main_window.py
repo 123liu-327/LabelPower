@@ -1,10 +1,10 @@
 import os
 from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                                QToolBar, QListWidget, QGraphicsView,
-                               QLabel, QLineEdit, QPushButton, QStatusBar, QMenu, QComboBox, QSizePolicy, QAbstractItemView, QSplitter, QCheckBox, QFrame)
+                               QLabel, QLineEdit, QPushButton, QStatusBar, QMenu, QComboBox, QSizePolicy, QAbstractItemView, QSplitter, QCheckBox, QFrame, QProgressBar)
 from ui.annotation_tree_widget import AnnotationTreeWidget
 from PySide6.QtCore import Qt, Signal, QRect, QSize
-from PySide6.QtGui import QAction, QActionGroup, QPainter, QColor, QFont, QIcon, QPixmap
+from PySide6.QtGui import QAction, QActionGroup, QPainter, QColor, QFont, QIcon, QPixmap, QKeySequence
 
 def create_text_icon(text, color="#94A3B8"):
     pixmap = QPixmap(24, 24)
@@ -384,6 +384,12 @@ class Ui_MainWindow(object):
         MainWindow.setWindowTitle("LabelPaw - 基于SAM3的智能标注系统")
         MainWindow.resize(1280, 800)
 
+        self.actionClearCurrentAnnotations = QAction("清空当前图片标注", MainWindow)
+        self.actionClearCurrentAnnotations.setShortcut(QKeySequence("Ctrl+Shift+Delete"))
+        self.actionClearCurrentAnnotations.setShortcutContext(Qt.WindowShortcut)
+        self.actionClearCurrentAnnotations.setToolTip("清空当前图片的当前格式标注（保留图片）")
+        MainWindow.addAction(self.actionClearCurrentAnnotations)
+
         # ================= Top Nav buttons (will be placed in central layout) =================
         font_icon = QFont("Segoe UI", 16, QFont.Bold)
 
@@ -594,10 +600,27 @@ class Ui_MainWindow(object):
         self.classesContainer.setObjectName("classesContainer")
         classesLayout = QVBoxLayout(self.classesContainer)
         classesLayout.setContentsMargins(0, 0, 0, 8)
-        self.labelClasses = QLabel("历史类别:")
+        classesLayout.setSpacing(6)
+
+        self.labelClasses = QLabel("项目类别:")
+        self.labelClasses.setStyleSheet("font-weight: 700;")
+        classHeaderLayout = QHBoxLayout()
+        classHeaderLayout.setContentsMargins(0, 0, 0, 0)
+        classHeaderLayout.setSpacing(6)
+        self.btnOpenClassGroupLibrary = QPushButton()
+        self.btnOpenClassGroupLibrary.setObjectName("btnOpenClassGroupLibrary")
+        self.btnOpenClassGroupLibrary.setIcon(QIcon("ui/icon/folder.svg"))
+        self.btnOpenClassGroupLibrary.setIconSize(QSize(15, 15))
+        self.btnOpenClassGroupLibrary.setFixedSize(30, 26)
+        self.btnOpenClassGroupLibrary.setCursor(Qt.PointingHandCursor)
+        self.btnOpenClassGroupLibrary.setToolTip("打开全局类别组库")
+        classHeaderLayout.addWidget(self.labelClasses)
+        classHeaderLayout.addStretch()
+        classHeaderLayout.addWidget(self.btnOpenClassGroupLibrary)
+
         self.classListWidget = AnnotationTreeWidget()
         self.listClasses = self.classListWidget.listWidget  # 兼容旧引用
-        classesLayout.addWidget(self.labelClasses)
+        classesLayout.addLayout(classHeaderLayout)
         classesLayout.addWidget(self.classListWidget)
 
         # Container for files
@@ -631,7 +654,7 @@ class Ui_MainWindow(object):
         self.btnDeleteFiles.setCursor(Qt.PointingHandCursor)
         self.btnDeleteFiles.setIcon(QIcon("ui/icon/trash.svg"))
         self.btnDeleteFiles.setIconSize(QSize(13, 13))
-        self.btnDeleteFiles.setToolTip("批量删除选中的图片")
+        self.btnDeleteFiles.setToolTip("删除勾选图片及其标注文件（会删除图片）")
         self.btnDeleteFiles.setFixedSize(22, 22)
         self.btnDeleteFiles.setStyleSheet("""
             QPushButton {
@@ -659,12 +682,56 @@ class Ui_MainWindow(object):
         filesHeaderLayout.addWidget(self.labelFiles)
         filesHeaderLayout.addWidget(self.labelSelectedCount)
         filesHeaderLayout.addStretch()
+
+        fileStatusLayout = QHBoxLayout()
+        fileStatusLayout.setContentsMargins(0, 0, 0, 0)
+        fileStatusLayout.setSpacing(6)
+        self.fileStatusFilter = QComboBox()
+        self.fileStatusFilter.setObjectName("fileStatusFilter")
+        self.fileStatusFilter.addItem("全部", "all")
+        self.fileStatusFilter.addItem("未标记", "unmarked")
+        self.fileStatusFilter.addItem("已标记", "marked")
+        self.fileStatusFilter.setToolTip("按当前标注格式筛选文件")
+        self.labelFileProgress = QLabel("完成 0/0")
+        self.labelFileProgress.setObjectName("labelFileProgress")
+        self.fileProgressBar = QProgressBar()
+        self.fileProgressBar.setObjectName("fileProgressBar")
+        self.fileProgressBar.setRange(0, 1)
+        self.fileProgressBar.setValue(0)
+        self.fileProgressBar.setTextVisible(False)
+        self.fileProgressBar.setFixedHeight(8)
+        fileStatusLayout.addWidget(self.fileStatusFilter)
+        fileStatusLayout.addWidget(self.labelFileProgress)
+        fileStatusLayout.addWidget(self.fileProgressBar, 1)
+
+        annotationActionsLayout = QHBoxLayout()
+        annotationActionsLayout.setContentsMargins(0, 0, 0, 0)
+        annotationActionsLayout.setSpacing(6)
+        self.btnClearCurrentAnnotations = QPushButton("清空当前标记")
+        self.btnClearCurrentAnnotations.setObjectName("btnClearCurrentAnnotations")
+        self.btnClearCurrentAnnotations.setToolTip(
+            "清空当前图片的当前格式标注（Ctrl+Shift+Delete），不会删除图片"
+        )
+        self.btnClearCurrentAnnotations.setCursor(Qt.PointingHandCursor)
+        self.btnClearCurrentAnnotations.setEnabled(False)
+        self.btnDeleteCheckedAnnotations = QPushButton("删除勾选标记")
+        self.btnDeleteCheckedAnnotations.setObjectName("btnDeleteCheckedAnnotations")
+        self.btnDeleteCheckedAnnotations.setToolTip(
+            "仅删除勾选图片的当前格式标注文件，不会删除图片"
+        )
+        self.btnDeleteCheckedAnnotations.setCursor(Qt.PointingHandCursor)
+        self.btnDeleteCheckedAnnotations.setEnabled(False)
+        annotationActionsLayout.addWidget(self.btnClearCurrentAnnotations)
+        annotationActionsLayout.addWidget(self.btnDeleteCheckedAnnotations)
         
         self.listFiles = QListWidget()
+        self.listFiles.setObjectName("listFiles")
         self.listFiles.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.listFiles.setContextMenuPolicy(Qt.CustomContextMenu)
         
         filesLayout.addWidget(self.filesHeader)
+        filesLayout.addLayout(fileStatusLayout)
+        filesLayout.addLayout(annotationActionsLayout)
         filesLayout.addWidget(self.listFiles)
 
         # Add both to splitter
